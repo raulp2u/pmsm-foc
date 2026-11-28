@@ -57,38 +57,10 @@
 /* External variables --------------------------------------------------------*/
 extern DMA_HandleTypeDef hdma_adc1;
 extern DMA_HandleTypeDef hdma_adc2;
-extern TIM_HandleTypeDef htim1;
 /* USER CODE BEGIN EV */
-extern OPAMP_HandleTypeDef hopamp1;
-extern OPAMP_HandleTypeDef hopamp2;
-
-extern int theta;
-
-extern volatile float iu;
-extern volatile float iv;
-extern volatile float iw;
-extern volatile float vu;
-extern volatile float vv;
-extern volatile float vw;
-extern volatile float vbus;
-
-extern ADC_HandleTypeDef hadc2;
 extern ADC_HandleTypeDef hadc1;
-extern  uint32_t adc1_buffer[2];
-extern  uint32_t adc2_buffer[4];
-extern volatile uint16_t iu_raw;
-extern volatile uint16_t iu_raw_op1;
-extern volatile uint16_t iu_raw_op2;
-extern volatile uint16_t iv_raw;
-extern volatile uint16_t iw_raw;
-extern volatile uint16_t vu_raw;
-extern volatile uint16_t vv_raw;
-extern volatile uint16_t vw_raw;
-extern volatile uint16_t vbus_raw;
-extern int flagdadosprontos;
-extern int opamp1selector;
-extern int opamp2selector;
-extern volatile int itcounter;
+extern ADC_HandleTypeDef hadc2;
+void Drive_TimerUpdate(void);
 /* USER CODE END EV */
 
 /******************************************************************************/
@@ -256,26 +228,19 @@ void DMA1_Channel2_IRQHandler(void)
   /* USER CODE END DMA1_Channel2_IRQn 1 */
 }
 
-/**
-  * @brief This function handles TIM1 capture compare interrupt.
-  */
-void TIM1_CC_IRQHandler(void)
+/* USER CODE BEGIN 1 */
+void TIM1_UP_TIM16_IRQHandler(void)
 {
-  /* USER CODE BEGIN TIM1_CC_IRQn 0 */
-  /* USER CODE END TIM1_CC_IRQn 0 */
-  HAL_TIM_IRQHandler(&htim1);
-  /* USER CODE BEGIN TIM1_CC_IRQn 1 */
-	itcounter++;
-
-	if(itcounter==4){
-
-
-		 HAL_ADC_Start_DMA(&hadc1, adc1_buffer, 2);
-
-	}
-  /* USER CODE END TIM1_CC_IRQn 1 */
+  if ((TIM1->SR & TIM_SR_UIF) != 0u)
+  {
+    TIM1->SR = (uint32_t)~TIM_SR_UIF;
+    Drive_TimerUpdate();
+  }
 }
 
-/* USER CODE BEGIN 1 */
-
+void ADC1_2_IRQHandler(void)
+{
+  HAL_ADC_IRQHandler(&hadc1);
+  HAL_ADC_IRQHandler(&hadc2);
+}
 /* USER CODE END 1 */

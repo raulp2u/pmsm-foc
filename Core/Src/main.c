@@ -23,59 +23,75 @@
 /* USER CODE BEGIN Includes */
 #include "arm_math.h"
 #include <math.h>
-#include "stm32g4xx_ll_dma.h"
+#include <stdatomic.h>
+#include <stdbool.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+#define CPU_HZ 150000000u
+#define PWM_HZ 20000u
+#define PWM_PERIOD_S (1.0f / PWM_HZ)
+#define PWM_ARR (CPU_HZ / (2u * PWM_HZ))
+#define PWM_ADC_CCR (PWM_ARR * 95u / 100u)
+#define PWM_DUTY_MAX (PWM_ARR * 90u / 100u)
+#define PWM_DUTY_MIN (PWM_ARR - PWM_DUTY_MAX)
+#define PWM_POINTS 10u
+#define CURRENT_SAMPLES 5u
+#define SPEED_DIVIDER 10u
+#define CURRENT_PERIOD_S (PWM_POINTS * PWM_PERIOD_S)
+#define SPEED_PERIOD_S (SPEED_DIVIDER * CURRENT_PERIOD_S)
+/* Current ADC channels are rank 1 on both converters. Sampling time is
+ * 2.5 ADCCLK cycles at HCLK/4, plus the timer time from ARR to CCR4. */
+#define ADC_APERTURE_S ((PWM_ARR - PWM_ADC_CCR + 10.0f) / CPU_HZ)
+#define OFFSET_CAL_SAMPLES 8192u
+#define ALIGN_CYCLES (2u * PWM_HZ / PWM_POINTS)
+#define MIN_BUS_V 12.0f
+#define CURRENT_SCALE (-(3.3f / 4095.0f) / 0.02f)
+#define BUS_SCALE ((3.3f / 4095.0f) * 21.6f)
+#define PI_RAD 3.14159265f
+#define TWO_PI (2.0f * PI_RAD)
+#define SQRT3_DIV_3 0.57735027f
+#define SQRT3_DIV_2 0.86602540f
+#define MOTOR_R 0.138f
+#define MOTOR_L 0.0001f
+#define RAMP_MAX 450.0f
+#define PLL_KP 150.0f
+#define PLL_KI 60000.0f
+#define SPEED_FILTER_HZ 80.0f
+
+_Static_assert(CPU_HZ % (2u * PWM_HZ) == 0, "TIM1 requires an integer period");
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "PWM flags must be lock-free");
+
+enum { ADC1_DONE = 1u, ADC2_DONE = 2u, ADC_DONE = ADC1_DONE | ADC2_DONE };
 
 typedef struct {
-    // Coeficientes (A Receita do Filtro)
-    float b0, b1, b2; // Pesos da Entrada
-    float a1, a2;     // Pesos da Saída (Feedback)
+    uint16_t a, b, c;
+    float theta_adc;
+} PwmPoint;
 
-    // Memória (O Histórico)
-    float x1, x2; // Entradas passadas (Ontem, Anteontem)
-    float y1, y2; // Saídas passadas (Ontem, Anteontem)
-} EstruturaFiltro;
+typedef struct {
+    PwmPoint point[PWM_POINTS];
+    bool enable;
+} PwmBlock;
 
+typedef struct {
+    uint16_t iv, iw, bus;
+    float theta;
+    uint32_t period;
+    uint32_t duty_total_a, duty_total_b, duty_total_c;
+} CurrentSample;
 
+typedef struct {
+    float kp, ki, integral;
+} PIController;
+
+typedef enum { DRIVE_OFF, DRIVE_ALIGN, DRIVE_RAMP, DRIVE_FOC } DriveMode;
+typedef enum { FAULT_NONE, FAULT_PWM_TIMING, FAULT_ADC, FAULT_CONTROL_LATE } DriveFault;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define SQRT3_DIV_3 0.57735027f  // 	1 / sqrt(3)
-#define SQRT3_DIV_2 0.86602540f  // 	sqrt(3) / 2
-#define TWO_DIV_3   0.66666667f  // 	2 / 3
-#define PI 3.14159265f
-#define TWO_PI 6.2831853f
-
-#define SERROW_MAX  10.0f
-#define SERROW_MIN -10.0f
-#define SERRQ_MAX   10.0f
-#define SERRQ_MIN  -10.0f
-#define SERRD_MAX   10.0f
-#define SERRD_MIN  -10.0f
-
-#define R 0.138f
-#define L 0.0001f
-#define Fs 10000.0f
-#define Ts (1 / Fs)
-
-#define CCM_VAR  __attribute__((section(".ccmram")))
-#define CCM_FUNC __attribute__((section(".ccmram.text")))
-
-// --- Ganhos do PLL (Observador de Ângulo) ---
-
-// KP: "Rigidez" do rastreamento. Define quão rápido o PLL reage a um erro de ângulo.
-// Valor muito baixo: Motor perde sincronismo se acelerar rápido.
-// Valor muito alto: O ângulo oscila e faz barulho.
-#define PLL_KP  150.0f
-
-// KI: "Memória" da velocidade. Ajuda a travar na velocidade correta.
-// Geralmente segue a relação de amortecimento crítico: Ki = (Kp^2) / 4
-// Para Kp=250 -> Ki ~= 15625. Mas em FOC costuma-se usar um pouco mais alto.
-#define PLL_KI  60000.0f
 
 /* USER CODE END PD */
 
@@ -100,152 +116,49 @@ OPAMP_HandleTypeDef hopamp2;
 TIM_HandleTypeDef htim1;
 
 /* USER CODE BEGIN PV */
-uint16_t adc1_buffer[1];
-uint16_t adc2_buffer[2];
+static _Alignas(uint32_t) volatile uint16_t adc1_buffer[1];
+static _Alignas(uint32_t) volatile uint16_t adc2_buffer[2];
+static volatile uint8_t adc_done;
+static uint32_t offset_sum_v, offset_sum_w, offset_count;
+static float offset_v, offset_w;
 
-volatile int flagdadosprontos=0;
+static PwmBlock pwm_blocks[2];
+static uint8_t pwm_bank;
+static atomic_bool pwm_ready;
+static PwmPoint active_point, staged_point;
+static bool staged_enable;
+static uint32_t pwm_period, last_update_cycles;
+static volatile bool timer_started;
+static uint32_t duty_total_a, duty_total_b, duty_total_c;
+static volatile uint8_t pwm_slot = PWM_POINTS - 1u;
 
-volatile uint16_t offset_iu_raw_op2=0;
-volatile uint16_t offset_iv_raw=0;
-volatile uint16_t offset_iw_raw=0;
-volatile uint16_t offset_iu_raw_op1=0;
+static CurrentSample current_blocks[2][CURRENT_SAMPLES];
+static uint8_t current_write_bank, current_read_bank;
+static atomic_bool current_ready;
+static volatile bool offset_ready, pwm_started;
+static volatile DriveFault drive_fault;
+static uint32_t control_deadline_cycles;
+static uint32_t current_deadlines[2];
 
-volatile int observador = 0;
-// Structs dos Filtros (COLOQUE NA CCMRAM)
-CCM_VAR EstruturaFiltro filtro_iv;
-CCM_VAR EstruturaFiltro filtro_iw;
+static DriveMode drive_mode;
+static uint16_t align_cycles;
+static uint8_t speed_divider, pll_lock_cycles;
+static float open_theta, open_omega;
+static float pll_theta, pll_omega, pll_integral;
+static float speed_filter_alpha;
+static volatile float speed_feedback;
+static float est_alpha, est_beta, derivative_alpha, derivative_beta;
+static bool previous_valid;
+static CurrentSample previous_sample;
+static PIController pi_d = {0.1f, 0.05f, 0.0f};
+static PIController pi_q = {0.1f, 0.05f, 0.0f};
+static PIController pi_speed = {0.1f, 0.05f, 0.0f};
 
-// Variáveis de Cálculo (Pode colocar na CCMRAM também)
-CCM_VAR float iv, iw, iu, vbus;
-
-
-volatile float vu=0;
-volatile float vv=0;
-volatile float vw=0;
-
-
-volatile uint16_t iu_raw;
-volatile uint16_t iu_raw_op1;
-volatile uint16_t iu_raw_op2;
-volatile uint16_t iv_raw;
-volatile uint16_t iw_raw;
-volatile float iv_raw_filtrada;
-volatile float iw_raw_filtrada;
-volatile uint16_t vu_raw;
-volatile uint16_t vv_raw;
-volatile uint16_t vw_raw;
-volatile uint16_t vbus_raw;
-volatile float va=0;
-volatile float vb=0;
-volatile float vd=0;
-volatile float vq=0;
-
-
-volatile float wref=0;
-volatile float wch=0;
-volatile float w=0;
-volatile float dw=0;
-volatile float errow=0;
-volatile float serrow=0;
-
-volatile float iq=0;
-volatile float id=0;
-
-volatile float ia_filtrada = 0.0f;
-volatile float ib_filtrada = 0.0f;
-
-volatile float erroiq=0;
-volatile float erroid=0;
-volatile float serroiq=0;
-volatile float serroid=0;
-
-volatile float diqref=0;
-volatile float iqref=0;
-
-volatile float didref=0;
-volatile float idref=0;
-
-
-volatile float ia=0;
-volatile float ib=0;
-volatile float ea=0;
-volatile float eb=0;
-volatile float dia=0;
-volatile float dib=0;
-volatile float dea=0;
-volatile float deb=0;
-
-volatile float iach=0;
-volatile float diach=0;
-
-volatile float each=0;
-volatile float deach=0;
-volatile float erroia=0;
-
-volatile float ibch=0;
-volatile float dibch=0;
-volatile float ebch=0;
-volatile float debch=0;
-
-volatile float erroib=0;
-
-volatile float vdref=0;
-volatile float vqref=0;
-
-
-
-volatile float ia_prev = 0.0f; // Corrente alpha do ciclo anterior
-volatile float ib_prev = 0.0f; // Corrente beta do ciclo anterior
-
-volatile float ea_filtrada = 0.0f; // BEMF alpha FILTRADA
-volatile float eb_filtrada = 0.0f; // BEMF beta FILTRADA
-
-volatile float thetavelho=0;
-volatile float theta=0;
-volatile float dtheta=0;
-volatile float thetach=0;
-
-// Ganhos do Filtro (Ajuste Fino)
-// Sugestão inicial: Alpha entre 0.05 e 0.2.
-float ALPHA = 0.01f;
-// Beta geralmente segue a relação: Beta ~= Alpha^2 / (2 - Alpha)
-// Para Alpha = 0.1, Beta ~= 0.005
-float BETA = 0.0001f;
-
-//ganhos chutados
-
-volatile float kpw = 0.1f; // Ganho Proporcional
-volatile float kiw = 0.05f; // Ganho Integral
-
-// Ganhos do PI de Corrente (Eixo Q)
-volatile float kpq = 0.1f;
-volatile float kiq = 0.05f;
-
-// Ganhos do PI de Corrente (Eixo D)
-volatile float kpd = 0.1f;
-volatile float kid = 0.05f;
-
-
-// Estados do Filtro Alpha-Beta
-float i_alpha_est = 0.0f, di_alpha_est = 0.0f;
-float i_beta_est = 0.0f,  di_beta_est  = 0.0f;
-
-// Estados do PLL
-float pll_theta = 0.0f;
-float pll_omega = 0.0f;
-float pll_integrator = 0.0f;
-
-// Saídas Finais para o FOC
-float theta_foc = 0.0f;    // Ângulo para usar em Park/InvPark
-float rpm_foc = 0.0f;      // Velocidade para controle
-
-// Inputs e Outputs do ciclo anterior (Necessário para BEMF)
-float valpha_prev = 0.0f;
-float vbeta_prev = 0.0f;
-
- float32_t sin_foc, cos_foc;
-
-
+/* Debugger setpoint in electrical rad/s. The original hardware has no
+ * documented steering-wheel control protocol. LPUART stays available. */
+volatile float wref = RAMP_MAX;
+volatile float id, iq, vbus;
+volatile uint32_t control_max_cycles, control_speed_max_cycles;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -260,15 +173,12 @@ static void MX_ADC1_Init(void);
 static void MX_LPUART1_UART_Init(void);
 static void MX_DAC1_Init(void);
 /* USER CODE BEGIN PFP */
-CCM_FUNC void Fast_Loop(void);
- void Inicializar_Filtros(void);
-CCM_FUNC float Processar_Filtro(EstruturaFiltro *f, float entrada);
-
+static void start_pipeline(void);
+static void run_control(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
 
 /* USER CODE END 0 */
 
@@ -310,396 +220,18 @@ int main(void)
   MX_LPUART1_UART_Init();
   MX_DAC1_Init();
   /* USER CODE BEGIN 2 */
-  TIM1->CCR1 = 0;
-  TIM1->CCR2 = 0;
-  TIM1->CCR3 = 0;
-
-
-
-  HAL_TIM_Base_Start(&htim1);
-
-  // 1. PREPARAR OS OPAMPS
-  // (Têm um pequeno tempo de inicialização, T_SU_OPAMP)
-  if (HAL_OPAMP_Start(&hopamp1) != HAL_OK)
-  {
-      Error_Handler();
-  }
-  if (HAL_OPAMP_Start(&hopamp2) != HAL_OK)
-  {
-      Error_Handler();
-  }
-  // Espere 1ms. T_SU_OPAMP é geralmente < 100us, então 1ms é muito seguro.
-  HAL_Delay(1);
-
-
-  // 2. CALIBRAR OS ADCS
-  // Esta função é BLOQUEANTE (já espera a calibração terminar).
-  // O HAL_Delay(100) original era desnecessário.
-  if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK)
-  {
-      Error_Handler();
-  }
-  if (HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK)
-  {
-      Error_Handler();
-  }
-   HAL_ADC_Start_DMA(&hadc1, adc1_buffer, 1);
-   HAL_ADC_Start_DMA(&hadc2, adc2_buffer, 2);
-
-   TIM1->CCR4=(TIM1->ARR)*0.95;
-
-   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
-   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
-   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
-   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
-   HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1);
-   HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2);
-   HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_3);
-
-   // 6. LOOP DE CALIBRAÇÃO DE OFFSET (MAIS ROBUSTO)
-
-   // Ajuste de Amostras:
-   // 4096 a 10kHz = ~0.4 segundos (Já é EXCELENTE para média)
-   // 8192 a 10kHz = ~0.8 segundos (Extremamente estável)
-   #define OFFSET_CAL_SAMPLES 8192
-
-   // Timeout:
-   // Deve ser maior que o tempo esperado.
-   // 8192 * 0.0001s = 819ms. Vamos dar 2000ms de folga.
-   #define OFFSET_CAL_TIMEOUT_MS 2000
-
-   uint32_t cal_start_tick;
-
-   // Acumuladores de 64 bits (Essencial para não estourar)
-   uint64_t temp_offset_iv = 0;
-   uint64_t temp_offset_iw = 0;
-
-   // Garante que o flag comece zerado
-   flagdadosprontos = 0;
-
-   // Pega o tempo inicial
-   cal_start_tick = HAL_GetTick();
-
-   for (int i = 0; i < OFFSET_CAL_SAMPLES; i++)
-   {
-       // Espera a interrupção do ADC setar o flag (ex: virar 1 ou 2)
-       // Nota: Adicionei 'volatile' na declaração da flag lá no topo do seu código? É importante.
-       while (flagdadosprontos == 0)
-       {
-           // Verifica se o tempo TOTAL excedeu o limite
-           if ((HAL_GetTick() - cal_start_tick) > OFFSET_CAL_TIMEOUT_MS)
-           {
-               // Se entrou aqui: O ADC parou ou a amostragem é mais lenta do que pensávamos.
-               Error_Handler();
-           }
-       }
-
-       // Limpa o flag para esperar a próxima
-       // (Se sua ISR incrementa até 2, talvez seja melhor: flagdadosprontos--)
-       flagdadosprontos = 0;
-
-       // Acumula
-       temp_offset_iv += iv_raw;
-       temp_offset_iw += iw_raw;
-
-       // Opcional: Se você usar Watchdog (IWDG), deve dar o "kick" aqui dentro
-       // HAL_IWDG_Refresh(&hiwdg);
-   }
-
-   // Calcula a média final
-   offset_iv_raw = (uint32_t)(temp_offset_iv / OFFSET_CAL_SAMPLES);
-   offset_iw_raw = (uint32_t)(temp_offset_iw / OFFSET_CAL_SAMPLES);
-
-   // Opcional: Resetar as variáveis filtradas iniciais para evitar "pulo" no filtro Alpha-Beta
-   iv = 0.0f; iw = 0.0f; iu = 0.0f;
-
-
-// 7. INICIAR DACS (para debug ou setpoints)
-if (HAL_DAC_Start(&hdac1, DAC_CHANNEL_1) != HAL_OK)
-{
-    Error_Handler();
-}
-if (HAL_DAC_Start(&hdac1, DAC_CHANNEL_2) != HAL_OK)
-{
-    Error_Handler();
-}
-
-	 int init = 1;
-
-
-	 Inicializar_Filtros();
-
-  /* USER CODE END 2 */
+  start_pipeline();
+/* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-	 while (1)
-	 {
+  while (1)
+  {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-
-		 if(flagdadosprontos>=2){
-
-			Fast_Loop();
-
-			 // 2. CLARKE TRANSFORM (Obtemos Ia e Ib no estator)
-			 ia = (TWO_DIV_3 * iu) - (TWO_DIV_3/2.0f * iv) - (TWO_DIV_3/2.0f * iw);
-			 ib = SQRT3_DIV_3 * (iv - iw);
-
-
-			 // =========================================================
-			 // BLOCO DO OBSERVADOR (RODA SEMPRE, INDEPENDENTE DO ESTADO)
-			 // =========================================================
-
-			 // --- PASSO 1: FILTRO ALPHA-BETA ---
-			 // Eixo Alpha
-			 float ia_pred = i_alpha_est + (di_alpha_est * Ts);
-			 float res_a   = ia - ia_pred;
-			 i_alpha_est   = ia_pred + (ALPHA * res_a);
-			 di_alpha_est  = di_alpha_est + ((BETA/Ts) * res_a);
-
-			 // Eixo Beta
-			 float ib_pred = i_beta_est + (di_beta_est * Ts);
-			 float res_b   = ib - ib_pred;
-			 i_beta_est    = ib_pred + (ALPHA * res_b);
-			 di_beta_est   = di_beta_est + ((BETA/Ts) * res_b);
-
-			 // --- PASSO 2: ESTIMADOR DE BEMF ---
-
-			 float e_alpha = valpha_prev - (R * i_alpha_est) - (L * di_alpha_est);
-			 float e_beta  = vbeta_prev  - (R * i_beta_est)  - (L * di_beta_est);
-
-			 // --- PASSO 3: PLL (Rastreamento de Ângulo) ---
-			 float32_t sin_pll, cos_pll;
-			 sin_pll = arm_sin_f32(pll_theta);
-			 cos_pll = arm_cos_f32(pll_theta);
-
-
-			 float error_pll = (e_alpha * cos_pll) + (e_beta * sin_pll);
-
-			 pll_integrator += error_pll * PLL_KI * Ts;
-			 pll_omega = (error_pll * PLL_KP) + pll_integrator;
-
-			 pll_theta += pll_omega * Ts;
-
-			 // Normalização Theta PLL
-			 if (pll_theta > (2.0f * PI)) pll_theta -= (2.0f * PI);
-			 else if (pll_theta < 0.0f)   pll_theta += (2.0f * PI);
-
-			 // --- PASSO 4: SAÍDA DO FOC (Theta Compensado) ---
-			 float theta_foc = pll_theta + (pll_omega * Ts * 1.5f);
-
-			 // Normalização Theta FOC
-			 if (theta_foc > (2.0f * PI)) theta_foc -= (2.0f * PI);
-			 else if (theta_foc < 0.0f)   theta_foc += (2.0f * PI);
-
-
-			 // =========================================================
-			 // MÁQUINA DE ESTADOS
-			 // =========================================================
-
-			 if(vbus < 12) // ESTADO 1: FALHA / BAIXA TENSÃO
-			 {
-				 TIM1->CCR1 = ((TIM1->ARR)/2);
-				 TIM1->CCR2 = ((TIM1->ARR)/2);
-				 TIM1->CCR3 = ((TIM1->ARR)/2);
-
-				 init = 1;
-				 // Zera variáveis do observador para evitar loucura na volta
-				 pll_integrator = 0; pll_theta = 0; pll_omega = 0;
-				 w=0;
-			 }
-			 else if(vbus > 12 && init == 1) // ESTADO 2: ALINHAMENTO
-			 {
-				 init = 0;
-				 va = 0.1f * vbus; vb = 0.0f; // Vetor fixo
-				 // ... (Cálculo do PWM mantido) ...
-				 vu = va;
-				 vv = (-0.5f * va);
-				 vw = (-0.5f * va);
-				 // Atualiza PWM...
-				 TIM1->CCR1 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vu / vbus));
-				 TIM1->CCR2 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vv / vbus));
-				 TIM1->CCR3 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vw / vbus));
-
-
-				 HAL_Delay(2000);
-				 // Define ângulo inicial do PLL igual ao alinhamento (0 graus)
-				 pll_theta = 0;
-			 }
-
-			 //--------------------------------------
-			 // ----ESTADO 3: RAMPA (MALHA ABERTA)---
-
-			 else if(vbus > 12 && init != 1 && observador!=2)
-			 {
-				 // 1. Aceleração
-				 if (w < 450.0f) { w = w + 1*Ts; }
-				 wref = w;
-
-				 // 2. Integração do Ângulo
-				 dtheta = w*Ts;
-				 theta = theta + dtheta;
-
-				 if (theta > TWO_PI){ theta = theta - TWO_PI;}
-
-
-				 // 5. Transição para Sensorless
-				 if(w > 440.0f)
-				 {
-					 observador=2;
-					 serrow = 0.0f; serroiq = 0.0f; serroid = 0.0f;
-
-					 // Sincroniza o PLL
-					 pll_integrator = w;
-					 // Opcional: forçar o ângulo do PLL ser igual ao da rampa para evitar tranco
-					 pll_theta = theta;
-				 }
-
-
-				 // 4. Geração dos Vetores (USANDO INVERSA DE PARK COMO ANTES)
-				 float32_t sin_ramp, cos_ramp;
-
-				 sin_ramp = arm_sin_f32(theta);
-				 cos_ramp = arm_cos_f32(theta);
-				 arm_inv_park_f32(0, (2*0.7*vbus/8 + 6*vbus*w/(8*450)), &va, &vb, sin_ramp, cos_ramp);
-
-				 // 6. Atualiza PWM
-				 vu = va;
-				 vv = (-0.5f * va) + (SQRT3_DIV_2 * vb);
-				 vw = (-0.5f * va) - (SQRT3_DIV_2 * vb);
-				 TIM1->CCR1 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vu / vbus));
-				 TIM1->CCR2 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vv / vbus));
-				 TIM1->CCR3 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vw / vbus));
-
-			 }
-
-			 //--------------------------------------------------------
-			 // ESTADO 4: CONTROLO FOC "SENSORLESS" (MALHA FECHADA)----
-			 //--------------------------------------------------------
-
-			 else if(vbus > 12 && init != 1 && observador!=0) // (observador==2)
-			 {
-				 // 1. FEEDBACK DE VELOCIDADE (Vem do PLL)
-				 w = pll_omega;
-
-				 // 2. PARK TRANSFORM (Calcula Id e Iq atuais)
-				 float32_t sin_foc, cos_foc;
-
-				 sin_foc = arm_sin_f32(theta_foc);
-				 cos_foc = arm_cos_f32(theta_foc);
-
-
-				 id = (i_alpha_est * cos_foc) + (i_beta_est * sin_foc);
-				 iq = (i_beta_est * cos_foc) - (i_alpha_est * sin_foc);
-
-
-				 // --- 3. CONTROLADOR DE VELOCIDADE ---
-				 errow = wref - w;
-				 serrow = serrow + errow*Ts;
-
-				 // Anti-Windup Velocidade (Seu código original)
-
-				 if(kiw > 0.00001f) {
-					 float SERROW_MAX_VAL = 3.0f / kiw;
-					 float SERROW_MIN_VAL = -3.0f / kiw;
-					 if (serrow > SERROW_MAX_VAL) serrow = SERROW_MAX_VAL;
-					 else if (serrow < SERROW_MIN_VAL) serrow = SERROW_MIN_VAL;
-				 }
-
-				 iqref = kpw*errow + kiw*serrow;
-
-				 // Saturação da Corrente de Referência (Limite de 3.0A)
-				 if (iqref < -3.0f) iqref = -3.0f;
-				 else if (iqref > 3.0f) iqref = 3.0f;
-
-
-				 // --- 4. CÁLCULO DO LIMITE DE TENSÃO (SVPWM) ---
-				 float v_limite = vbus * SQRT3_DIV_3; // Max tensão disponível no vetor
-
-
-				 // --- 5. CONTROLADOR DE CORRENTE Q ---
-				 erroiq = iqref - iq;
-				 serroiq = serroiq + erroiq*Ts;
-
-				 // Anti-Windup IQ (Dinâmico baseada no Vbus)
-				 if(kiq > 0.00001f) {
-					 float SERRQ_MAX_VAL = v_limite / kiq;
-					 float SERRQ_MIN_VAL = -v_limite / kiq;
-					 if (serroiq > SERRQ_MAX_VAL) serroiq = SERRQ_MAX_VAL;
-					 else if (serroiq < SERRQ_MIN_VAL) serroiq = SERRQ_MIN_VAL;
-				 }
-
-				 vq = kpq*erroiq + kiq*serroiq;
-
-				 // Saturação da Tensão Q
-				 if (vq > v_limite) vq = v_limite;
-				 else if (vq < -v_limite) vq = -v_limite;
-
-				 // --- 6. CONTROLADOR DE CORRENTE D ---
-				 erroid = 0.0f - id; // IdRef é 0
-				 serroid = serroid + erroid*Ts;
-
-				 // Anti-Windup ID
-				 if(kid > 0.00001f) {
-					 float SERRD_MAX_VAL = v_limite / kid;
-					 float SERRD_MIN_VAL = -v_limite / kid;
-					 if (serroid > SERRD_MAX_VAL) serroid = SERRD_MAX_VAL;
-					 else if (serroid < SERRD_MIN_VAL) serroid = SERRD_MIN_VAL;
-				 }
-
-				 vd = kpd*erroid + kid*serroid;
-
-				 // Saturação da Tensão D
-				 if (vd > v_limite) vd = v_limite;
-				 else if (vd < -v_limite) vd = -v_limite;
-
-
-				 // --- 7. INVERSE PARK TRANSFORM ---
-				 arm_inv_park_f32(vd, vq, &va, &vb, sin_foc, cos_foc);
-
-				 // --- 8. ATUALIZAÇÃO DO PWM (SVPWM) ---
-				 vu = va;
-				 vv = (-0.5f * va) + (SQRT3_DIV_2 * vb);
-				 vw = (-0.5f * va) - (SQRT3_DIV_2 * vb);
-
-				 TIM1->CCR1 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vu / vbus));
-				 TIM1->CCR2 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vv / vbus));
-				 TIM1->CCR3 = ((TIM1->ARR)*0.8f / 2) * (1.0f + (vw / vbus));
-
-
-
-
-			 } // fim sensorless
-
-			 // =========================================================
-			 // DEBUG DAC (VISUALIZAÇÃO EM TEMPO REAL)
-			 // =========================================================
-
-			 // --- CANAL 1: THETA ESTIMADO (0 a 3.3V = 0 a 360 graus) ---
-			 // Normaliza de 0..2PI para 0..4095
-			 uint32_t dac_theta_val = (uint32_t)( (theta_foc / (2.0f * PI)) * 4095.0f );
-			 // Proteção simples (caso o theta passe um pouquinho de 2PI por erro numérico)
-			 if (dac_theta_val > 4095) dac_theta_val = 4095;
-			 HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R, dac_theta_val);
-			 // --- CANAL 2: CORRENTE ALPHA ESTIMADA (Senoide Centralizada) ---
-			 // O DAC vai oscilar entre 1248 e 2848.
-			 float DAC_GAIN_I = 200.0f;
-			 int32_t dac_current_val = 2048 + (int32_t)(i_alpha_est * DAC_GAIN_I);
-			 // Saturação para não estourar o DAC (0 a 4095)
-			 if (dac_current_val > 4095) dac_current_val = 4095;
-			 else if (dac_current_val < 0) dac_current_val = 0;
-			 HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_2, DAC_ALIGN_12B_R, (uint32_t)dac_current_val);
-			 // =========================================================
-			 // O estimador de BEMF precisa saber que tensão foi aplicada NESTE ciclo
-			 // para calcular a BEMF no PRÓXIMO ciclo.
-
-			 valpha_prev = va;
-			 vbeta_prev  = vb;
-		 }//Fim do if flag
-		 } // Fim do while
-
+    run_control();
+  }
   /* USER CODE END 3 */
 }
 
@@ -725,7 +257,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
   RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV4;
-  RCC_OscInitStruct.PLL.PLLN = 85;
+  RCC_OscInitStruct.PLL.PLLN = 75;
   RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
   RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
   RCC_OscInitStruct.PLL.PLLR = RCC_PLLR_DIV2;
@@ -1077,7 +609,7 @@ static void MX_TIM1_Init(void)
   htim1.Instance = TIM1;
   htim1.Init.Prescaler = 0;
   htim1.Init.CounterMode = TIM_COUNTERMODE_CENTERALIGNED1;
-  htim1.Init.Period = 8499;
+  htim1.Init.Period = PWM_ARR;
   htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim1.Init.RepetitionCounter = 0;
   htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
@@ -1120,13 +652,12 @@ static void MX_TIM1_Init(void)
   {
     Error_Handler();
   }
-  sConfigOC.OCMode = TIM_OCMODE_PWM2;
   if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
   {
     Error_Handler();
   }
   sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
-  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
+  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_ENABLE;
   sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
   sBreakDeadTimeConfig.DeadTime = 20;
   sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
@@ -1161,10 +692,10 @@ static void MX_DMA_Init(void)
 
   /* DMA interrupt init */
   /* DMA1_Channel1_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
   /* DMA1_Channel2_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 1, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel2_IRQn);
 
 }
@@ -1216,105 +747,424 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
-
-CCM_FUNC void Fast_Loop(void) {
-
-    // ZONA CRÍTICA
-    __disable_irq();
-    flagdadosprontos = 0;
-
-    // Captura snapshots (Cópia rápida)
-    // Nota: iv_raw está na RAM lenta, mas a leitura é única e rápida.
-    float raw_v = (float)iv_raw;
-    float raw_w = (float)iw_raw;
-    float raw_bus = (float)vbus_raw;
-    __enable_irq();
-
-    // O processamento pesado acontece agora usando dados e código na CCMRAM
-
-    // 1. Filtros
-    float iv_filtrada = Processar_Filtro(&filtro_iv, raw_v);
-    float iw_filtrada = Processar_Filtro(&filtro_iw, raw_w);
-
-    // 2. Conversão Física
-    iv = -1.0f * (iv_filtrada - offset_iv_raw) * (3.3f / 4095.0f) / 0.02f;
-    iw = -1.0f * (iw_filtrada - offset_iw_raw) * (3.3f / 4095.0f) / 0.02f;
-
-    // 3. Kirchhoff e Vbus
-    iu = -iv - iw;
-    vbus = (raw_bus * (3.3f / 4095.0f)) * 21.6f;
-
-
-}
-
-
-// --- Configura os coeficientes para 250Hz ---
-CCM_FUNC void Inicializar_Filtros(void) {
-    // --- COEFICIENTES DE 1ª ORDEM (Bessel/Butterworth) ---
-
-    // Numerador (Entrada)
-    float B0 = 0.30926852f;
-    float B1 = 0.30926852f;
-    float B2 = 0.0f; // Zero (Filtro de 1ª ordem não tem z^-2)
-
-    // Denominador (Saída/Feedback)
-    // ATENÇÃO: Invertemos o sinal de A1 para negativo para manter o ganho unitário
-    // na fórmula de subtração: saida = ... - (a1 * y1)
-    float A1 = -0.38146295f;
-    float A2 =  0.0f; // Zero
-
-    // --- Configuração FASE V ---
-    filtro_iv.b0 = B0; filtro_iv.b1 = B1; filtro_iv.b2 = B2;
-    filtro_iv.a1 = A1; filtro_iv.a2 = A2;
-
-    // Zera memória
-    filtro_iv.x1 = 0; filtro_iv.x2 = 0;
-    filtro_iv.y1 = 0; filtro_iv.y2 = 0;
-
-    // --- Configuração FASE W ---
-    filtro_iw = filtro_iv; // Copia tudo
-}
-
-// Mantém a função de processamento igual (ela funciona para 1ª e 2ª ordem)
-CCM_FUNC float Processar_Filtro(EstruturaFiltro *f, float entrada) {
-    float saida = (f->b0 * entrada) + (f->b1 * f->x1) + (f->b2 * f->x2)
-                - (f->a1 * f->y1) - (f->a2 * f->y2);
-
-    f->x2 = f->x1;
-    f->x1 = entrada;
-
-    f->y2 = f->y1;
-    f->y1 = saida;
-
-    return saida;
-}
-
-
-void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
+static float clamp(float value, float minimum, float maximum)
 {
+    return fminf(fmaxf(value, minimum), maximum);
+}
 
+static float wrap_angle(float angle)
+{
+    if (angle >= TWO_PI) return angle - TWO_PI;
+    if (angle < 0.0f) return angle + TWO_PI;
+    return angle;
+}
 
+static void latch_fault(DriveFault fault)
+{
+    if (drive_fault == FAULT_NONE) drive_fault = fault;
+    CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+}
 
-  if (hadc->Instance == hadc1.Instance)
-  {
+static void start_pipeline(void)
+{
+    if (HAL_OPAMP_Start(&hopamp1) != HAL_OK || HAL_OPAMP_Start(&hopamp2) != HAL_OK)
+        Error_Handler();
+    HAL_Delay(1u);
+    if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK ||
+        HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK)
+        Error_Handler();
 
-	  GPIOB->ODR ^= GPIO_PIN_12;
-      iw_raw = adc1_buffer[0];
+    if (HAL_DAC_Start(&hdac1, DAC_CHANNEL_1) != HAL_OK ||
+        HAL_DAC_Start(&hdac1, DAC_CHANNEL_2) != HAL_OK ||
+        HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc1_buffer, 1u) != HAL_OK ||
+        HAL_ADC_Start_DMA(&hadc2, (uint32_t *)adc2_buffer, 2u) != HAL_OK)
+        Error_Handler();
+    __HAL_DMA_DISABLE_IT(&hdma_adc1, DMA_IT_HT);
+    __HAL_DMA_DISABLE_IT(&hdma_adc2, DMA_IT_HT);
 
-      flagdadosprontos++;
-  }
+    for (uint8_t bank = 0u; bank < 2u; ++bank)
+        for (uint8_t k = 0u; k < PWM_POINTS; ++k)
+            pwm_blocks[bank].point[k] = (PwmPoint){PWM_ARR/2u, PWM_ARR/2u, PWM_ARR/2u, 0.0f};
+    staged_point = pwm_blocks[0].point[0];
 
+    TIM1->CCR1 = staged_point.a;
+    TIM1->CCR2 = staged_point.b;
+    TIM1->CCR3 = staged_point.c;
+    SET_BIT(TIM1->CCMR2, TIM_CCMR2_OC4PE);
+    TIM1->CCR4 = PWM_ADC_CCR;
+    TIM1->RCR = 0u;
+    TIM1->EGR = TIM_EGR_UG; /* Load preloads while CEN and MOE are clear. */
+    TIM1->CNT = 0u;
+    TIM1->CCER |= TIM_CCER_CC1E | TIM_CCER_CC1NE | TIM_CCER_CC2E |
+                  TIM_CCER_CC2NE | TIM_CCER_CC3E | TIM_CCER_CC3NE;
 
-  if (hadc->Instance == hadc2.Instance)
-  {
-	  GPIOB->ODR ^= GPIO_PIN_12;
-      iv_raw = adc2_buffer[0];
-      vbus_raw = adc2_buffer[1];
-      flagdadosprontos++;
-  }
-  }
+    speed_filter_alpha = 1.0f - expf(-TWO_PI * SPEED_FILTER_HZ * CURRENT_PERIOD_S);
 
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0u;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 
+    HAL_NVIC_SetPriority(TIM1_UP_TIM16_IRQn, 0u, 0u);
+    HAL_NVIC_EnableIRQ(TIM1_UP_TIM16_IRQn);
+    HAL_NVIC_SetPriority(ADC1_2_IRQn, 1u, 0u);
+    HAL_NVIC_EnableIRQ(ADC1_2_IRQn);
+
+    /* RM0440: write odd RCR after CEN for update on overflow (CNT=ARR).
+     * Start with RCR=0 in the internal counter so the first top updates. */
+    __disable_irq();
+    TIM1->SR = 0u;
+    TIM1->DIER = TIM_DIER_UIE;
+    SET_BIT(TIM1->CR1, TIM_CR1_CEN);
+    TIM1->RCR = 1u;
+    __enable_irq();
+}
+
+/* Called just after the hardware transfers CCR1-3 at CNT=ARR. */
+void Drive_TimerUpdate(void)
+{
+    const uint32_t now = DWT->CYCCNT;
+    if (drive_fault != FAULT_NONE) return;
+    if ((TIM1->CR1 & TIM_CR1_DIR) == 0u ||
+        (timer_started && now - last_update_cycles > CPU_HZ / PWM_HZ * 3u / 2u))
+    {
+        latch_fault(FAULT_PWM_TIMING);
+        return;
+    }
+    const bool adc_expected = !pwm_started || pwm_slot < CURRENT_SAMPLES;
+    if (timer_started && adc_done != (adc_expected ? ADC_DONE : 0u))
+    {
+        latch_fault(FAULT_ADC);
+        return;
+    }
+
+    timer_started = true;
+    last_update_cycles = now;
+    ++pwm_period;
+    adc_done = 0u;
+    pwm_slot = (uint8_t)((pwm_slot + 1u) % PWM_POINTS);
+    duty_total_a += active_point.a;
+    duty_total_b += active_point.b;
+    duty_total_c += active_point.c;
+    active_point = staged_point;
+
+    if (pwm_slot == 0u)
+    {
+        if (atomic_load_explicit(&current_ready, memory_order_acquire))
+        {
+            latch_fault(FAULT_CONTROL_LATE);
+            return;
+        }
+        pwm_started = offset_ready;
+        control_deadline_cycles = now + (PWM_POINTS - 1u) * (CPU_HZ / PWM_HZ);
+        if (pwm_started && staged_enable)
+            SET_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+        else
+            CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+    }
+    if (!pwm_started) return;
+
+    const bool swap = pwm_slot == PWM_POINTS - 1u;
+    if (swap)
+    {
+        if (!atomic_load_explicit(&pwm_ready, memory_order_acquire))
+        {
+            latch_fault(FAULT_CONTROL_LATE);
+            return;
+        }
+        pwm_bank ^= 1u;
+    }
+    const uint8_t next_slot = swap ? 0u : pwm_slot + 1u;
+    const PwmPoint *next = &pwm_blocks[pwm_bank].point[next_slot];
+    staged_point = *next;
+    staged_enable = pwm_blocks[pwm_bank].enable;
+    TIM1->CCR1 = next->a;
+    TIM1->CCR2 = next->b;
+    TIM1->CCR3 = next->c;
+    /* PWM1 OC4REF rises on the down-count at CCR4. A zero-width
+     * compare keeps OC4REF inactive for the unsampled half of the block. */
+    TIM1->CCR4 = next_slot < CURRENT_SAMPLES ? PWM_ADC_CCR : 0u;
+    if (swap) atomic_store_explicit(&pwm_ready, false, memory_order_release);
+}
+
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *adc)
+{
+    if (drive_fault != FAULT_NONE || !timer_started) return;
+    if (pwm_started && pwm_slot >= CURRENT_SAMPLES)
+    {
+        latch_fault(FAULT_ADC);
+        return;
+    }
+    const uint8_t done = adc->Instance == ADC1 ? ADC1_DONE : ADC2_DONE;
+    if ((adc_done & done) != 0u)
+    {
+        latch_fault(FAULT_ADC);
+        return;
+    }
+    /* Both DMA IRQs have the same priority. Only the second one consumes
+     * the two staging buffers for this PWM period. Keep the mask incomplete
+     * until all copies are done so TIM1 detects a late ADC callback. */
+    const uint8_t completed = adc_done | done;
+    if (completed != ADC_DONE)
+    {
+        adc_done = completed;
+        return;
+    }
+
+    if (!offset_ready)
+    {
+        offset_sum_v += adc2_buffer[0];
+        offset_sum_w += adc1_buffer[0];
+        if (++offset_count == OFFSET_CAL_SAMPLES)
+        {
+            offset_v = (float)offset_sum_v / OFFSET_CAL_SAMPLES;
+            offset_w = (float)offset_sum_w / OFFSET_CAL_SAMPLES;
+            offset_ready = true;
+        }
+    }
+    else if (pwm_started && pwm_slot < CURRENT_SAMPLES)
+    {
+        CurrentSample *sample = &current_blocks[current_write_bank][pwm_slot];
+        *sample = (CurrentSample){
+            .iv = adc2_buffer[0], .iw = adc1_buffer[0], .bus = adc2_buffer[1],
+            .theta = active_point.theta_adc, .period = pwm_period,
+            .duty_total_a = duty_total_a, .duty_total_b = duty_total_b, .duty_total_c = duty_total_c
+        };
+        if (pwm_slot == CURRENT_SAMPLES - 1u)
+        {
+            current_deadlines[current_write_bank] = control_deadline_cycles;
+            current_write_bank ^= 1u;
+            atomic_store_explicit(&current_ready, true, memory_order_release);
+        }
+    }
+    adc_done = completed;
+}
+
+void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *adc)
+{
+    (void)adc;
+    latch_fault(FAULT_ADC);
+}
+
+static float run_pi(PIController *pi, float error, float interval, float limit)
+{
+    const float prop = pi->kp * error;
+    const float integral = clamp(pi->integral + pi->ki * interval * error, -limit, limit);
+    const float output = prop + integral;
+    if ((output <= limit || error < 0.0f) && (output >= -limit || error > 0.0f))
+        pi->integral = integral;
+    return clamp(prop + pi->integral, -limit, limit);
+}
+
+/* The observer runs on the batch, using the actual interval between samples.
+ * Duty sums include the unsampled half of the cycle. The voltage model uses
+ * the measured bus and ideal PWM duties, with no dead-time correction. */
+static bool update_observer(const CurrentSample *sample, float alpha, float beta, float bus)
+{
+    if (!previous_valid)
+    {
+        est_alpha = alpha;
+        est_beta = beta;
+        previous_sample = *sample;
+        previous_valid = true;
+        return false;
+    }
+
+    const uint32_t periods = sample->period - previous_sample.period;
+    const float dt = periods * PWM_PERIOD_S;
+    /* Both sample instants are in the 000 window just after the top.
+     * The omitted/added fractions of a PWM period contribute zero voltage. */
+    const float count_scale = 1.0f / ((float)periods * PWM_ARR);
+    const float a = (float)(sample->duty_total_a - previous_sample.duty_total_a) * count_scale;
+    const float b = (float)(sample->duty_total_b - previous_sample.duty_total_b) * count_scale;
+    const float c = (float)(sample->duty_total_c - previous_sample.duty_total_c) * count_scale;
+    const float alpha_gain = 0.01f * (dt / 0.0001f);
+    const float beta_gain = alpha_gain * alpha_gain;
+    const float alpha_pred = est_alpha + derivative_alpha * dt;
+    const float beta_pred = est_beta + derivative_beta * dt;
+    est_alpha = alpha_pred + alpha_gain * (alpha - alpha_pred);
+    est_beta = beta_pred + alpha_gain * (beta - beta_pred);
+    derivative_alpha += (beta_gain / dt) * (alpha - alpha_pred);
+    derivative_beta += (beta_gain / dt) * (beta - beta_pred);
+
+    const float emf_alpha = bus * (2.0f*a - b - c) / 3.0f -
+                            MOTOR_R * est_alpha - MOTOR_L * derivative_alpha;
+    const float emf_beta = bus * SQRT3_DIV_3 * (b - c) -
+                           MOTOR_R * est_beta - MOTOR_L * derivative_beta;
+    const float theta_mid = wrap_angle(pll_theta + 0.5f * pll_omega * dt);
+    const float sin_theta = arm_sin_f32(theta_mid);
+    const float cos_theta = arm_cos_f32(theta_mid);
+    const float emf_d = emf_alpha * cos_theta + emf_beta * sin_theta;
+    const float emf_q = emf_beta * cos_theta - emf_alpha * sin_theta;
+    /* Existing startup is forward-only. A positive q-axis BEMF indicates
+     * the forward lock branch. For this convention the PLL error is -emf_d. */
+    const float error = -emf_d;
+    pll_integral = clamp(pll_integral + PLL_KI * error * dt, 0.0f, 2.0f * RAMP_MAX);
+    pll_omega = clamp(PLL_KP * error + pll_integral, 0.0f, 2.0f * RAMP_MAX);
+    pll_theta = wrap_angle(pll_theta + pll_omega * dt);
+    previous_sample = *sample;
+    return emf_q > 0.5f && fabsf(emf_d) < 0.3f * emf_q;
+}
+
+static PwmPoint modulate(float vd_cmd, float vq_cmd, float bus, float theta, float theta_adc)
+{
+    if (bus < MIN_BUS_V)
+        return (PwmPoint){PWM_ARR/2u, PWM_ARR/2u, PWM_ARR/2u, theta_adc};
+
+    float alpha, beta;
+    arm_inv_park_f32(vd_cmd, vq_cmd, &alpha, &beta,
+                     arm_sin_f32(theta), arm_cos_f32(theta));
+    const float a = alpha;
+    const float b = -0.5f * alpha + SQRT3_DIV_2 * beta;
+    const float c = -0.5f * alpha - SQRT3_DIV_2 * beta;
+    const float common = -0.5f * (fmaxf(a, fmaxf(b, c)) + fminf(a, fminf(b, c)));
+    const float scale = PWM_ARR / bus;
+    return (PwmPoint){
+        (uint16_t)clamp(0.5f * PWM_ARR + (a + common) * scale + 0.5f, PWM_DUTY_MIN, PWM_DUTY_MAX),
+        (uint16_t)clamp(0.5f * PWM_ARR + (b + common) * scale + 0.5f, PWM_DUTY_MIN, PWM_DUTY_MAX),
+        (uint16_t)clamp(0.5f * PWM_ARR + (c + common) * scale + 0.5f, PWM_DUTY_MIN, PWM_DUTY_MAX),
+        theta_adc
+    };
+}
+
+static void reset_controller(void)
+{
+    open_theta = open_omega = pll_theta = pll_omega = pll_integral = 0.0f;
+    derivative_alpha = derivative_beta = speed_feedback = 0.0f;
+    previous_valid = false;
+    align_cycles = speed_divider = pll_lock_cycles = 0u;
+    pi_d.integral = pi_q.integral = pi_speed.integral = 0.0f;
+}
+
+static void run_control(void)
+{
+    if (drive_fault != FAULT_NONE || !atomic_load_explicit(&current_ready, memory_order_acquire))
+        return;
+    const uint32_t started = DWT->CYCCNT;
+    const uint32_t deadline = current_deadlines[current_read_bank];
+    const CurrentSample *samples = current_blocks[current_read_bank];
+    float sum_d = 0.0f, sum_q = 0.0f, sum_bus = 0.0f;
+    float vd_cmd = 0.0f, vq_cmd = 0.0f;
+    bool speed_step = false, pll_locked = false;
+    static float iq_ref;
+
+    for (uint8_t k = 0u; k < CURRENT_SAMPLES; ++k)
+    {
+        const CurrentSample *sample = &samples[k];
+        const float iv = (sample->iv - offset_v) * CURRENT_SCALE;
+        const float iw = (sample->iw - offset_w) * CURRENT_SCALE;
+        const float alpha = -iv - iw;
+        const float beta = SQRT3_DIV_3 * (iv - iw);
+        const float bus = sample->bus * BUS_SCALE;
+        const float sin_theta = arm_sin_f32(sample->theta);
+        const float cos_theta = arm_cos_f32(sample->theta);
+        sum_d += alpha * cos_theta + beta * sin_theta;
+        sum_q += beta * cos_theta - alpha * sin_theta;
+        sum_bus += bus;
+        if (drive_mode == DRIVE_RAMP || drive_mode == DRIVE_FOC)
+            pll_locked = update_observer(sample, alpha, beta, bus);
+    }
+    id = sum_d / CURRENT_SAMPLES;
+    iq = sum_q / CURRENT_SAMPLES;
+    vbus = sum_bus / CURRENT_SAMPLES;
+    /* The full PLL output still integrates the electrical angle. Feed the
+     * speed PI the filtered I state, once per current cycle before decimation. */
+    speed_feedback += speed_filter_alpha * (pll_integral - speed_feedback);
+    current_read_bank ^= 1u;
+    atomic_store_explicit(&current_ready, false, memory_order_release);
+
+    if (vbus < MIN_BUS_V)
+    {
+        drive_mode = DRIVE_OFF;
+        CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+        reset_controller();
+    }
+    else if (drive_mode == DRIVE_OFF)
+    {
+        reset_controller();
+        drive_mode = DRIVE_ALIGN;
+    }
+    else if (drive_mode == DRIVE_ALIGN && ++align_cycles >= ALIGN_CYCLES)
+    {
+        drive_mode = DRIVE_RAMP;
+    }
+
+    if (drive_mode == DRIVE_ALIGN)
+        vd_cmd = 0.04f * vbus;
+    if (drive_mode == DRIVE_RAMP)
+    {
+        open_omega = fminf(open_omega + CURRENT_PERIOD_S, clamp(wref, 0.0f, RAMP_MAX));
+        vq_cmd = vbus * (0.07f + 0.30f * open_omega / RAMP_MAX);
+        /* Compare rotor estimate and ramp angle at the next block boundary. */
+        const float lead = (PWM_POINTS - CURRENT_SAMPLES + 1u) * PWM_PERIOD_S - ADC_APERTURE_S;
+        const float predicted = wrap_angle(pll_theta + pll_omega * lead);
+        const float error = wrap_angle(predicted - open_theta + PI_RAD) - PI_RAD;
+        if (open_omega > 440.0f && pll_locked && fabsf(pll_omega - open_omega) < 45.0f &&
+            fabsf(error) < PI_RAD / 6.0f)
+        {
+            if (++pll_lock_cycles >= 20u)
+            {
+                drive_mode = DRIVE_FOC;
+                speed_divider = SPEED_DIVIDER - 1u;
+            }
+        }
+        else
+            pll_lock_cycles = 0u;
+    }
+    if (drive_mode == DRIVE_FOC)
+    {
+        if (++speed_divider == SPEED_DIVIDER)
+        {
+            speed_divider = 0u;
+            speed_step = true;
+            iq_ref = run_pi(&pi_speed, clamp(wref, 0.0f, RAMP_MAX) - speed_feedback,
+                            SPEED_PERIOD_S, 3.0f);
+        }
+
+        const float limit = (float)(PWM_DUTY_MAX - PWM_DUTY_MIN) / PWM_ARR * vbus * SQRT3_DIV_3;
+        const float error_d = -id;
+        const float error_q = iq_ref - iq;
+        vd_cmd = run_pi(&pi_d, error_d, CURRENT_PERIOD_S, limit);
+        /* Limit the combined voltage vector, with d-axis priority. */
+        const float limit_q = sqrtf(fmaxf(0.0f, limit * limit - vd_cmd * vd_cmd));
+        vq_cmd = run_pi(&pi_q, error_q, CURRENT_PERIOD_S, limit_q);
+    }
+
+    if (atomic_load_explicit(&pwm_ready, memory_order_acquire))
+    {
+        latch_fault(FAULT_CONTROL_LATE);
+        return;
+    }
+
+    PwmBlock *next = &pwm_blocks[pwm_bank ^ 1u];
+    next->enable = drive_mode != DRIVE_OFF;
+    const bool closed_loop = drive_mode == DRIVE_FOC;
+    const float omega = closed_loop ? pll_omega : open_omega;
+    const float lead = (PWM_POINTS - CURRENT_SAMPLES + 1u) * PWM_PERIOD_S - ADC_APERTURE_S;
+    float theta = closed_loop ? wrap_angle(pll_theta + omega * lead) : open_theta;
+    for (uint8_t k = 0u; k < PWM_POINTS; ++k)
+    {
+        next->point[k] = modulate(vd_cmd, vq_cmd, vbus, theta,
+                                 wrap_angle(theta + omega * ADC_APERTURE_S));
+        theta = wrap_angle(theta + omega * PWM_PERIOD_S);
+    }
+    if (!closed_loop) open_theta = theta;
+
+    const uint32_t elapsed = DWT->CYCCNT - started;
+    if (elapsed > control_max_cycles) control_max_cycles = elapsed;
+    if (speed_step && elapsed > control_speed_max_cycles) control_speed_max_cycles = elapsed;
+    if ((int32_t)(DWT->CYCCNT - deadline) >= 0)
+    {
+        latch_fault(FAULT_CONTROL_LATE);
+        return;
+    }
+    if (drive_fault == FAULT_NONE)
+        atomic_store_explicit(&pwm_ready, true, memory_order_release);
+
+    HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R,
+                     (uint32_t)((closed_loop ? pll_theta : open_theta) * (4095.0f / TWO_PI)));
+    HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_2, DAC_ALIGN_12B_R,
+                     (uint32_t)clamp(2048.0f + 200.0f * id, 0.0f, 4095.0f));
+}
 /* USER CODE END 4 */
 
 /**
@@ -1325,6 +1175,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
   __disable_irq();
   while (1)
   {
