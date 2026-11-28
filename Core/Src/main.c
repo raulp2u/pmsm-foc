@@ -55,9 +55,21 @@
 #define SQRT3_DIV_2 0.86602540f
 #define MOTOR_R 0.138f
 #define MOTOR_L 0.0001f
-#define RAMP_MAX 450.0f
-#define PLL_KP 150.0f
-#define PLL_KI 60000.0f
+#define MOTOR_SPEED_MAX 789.2083f  /* Electrical rad/s at the 50 V design point. */
+#define IF_ACCEL 5.0f
+#define FOC_ACCEL 20.0f
+#define ALIGN_CURRENT_A 2.0f
+#define ALIGN_SLEW_A_S 10.0f
+#define ID_SLEW_A_S 2.0f
+#define IQ_SLEW_A_S 20.0f
+#define IQ_REF_LIMIT_A 3.0f
+#define BEMF_CAPTURE_V 1.0f
+#define BEMF_FILTER_TAU_S 0.00530516f /* 30 Hz nominal. */
+#define CAPTURE_CYCLES (PWM_HZ / PWM_POINTS / 10u)
+#define MEASUREMENT_LEAD_S ((PWM_POINTS - CURRENT_SAMPLES + 1u) * PWM_PERIOD_S - ADC_APERTURE_S)
+#define PLL_KP 220.0f
+#define PLL_KI 24700.0f
+#define PLL_SPEED_MAX 2000.0f
 #define SPEED_FILTER_HZ 80.0f
 
 _Static_assert(CPU_HZ % (2u * PWM_HZ) == 0, "TIM1 requires an integer period");
@@ -141,22 +153,24 @@ static uint32_t control_deadline_cycles;
 static uint32_t current_deadlines[2];
 
 static DriveMode drive_mode;
-static uint16_t align_cycles;
-static uint8_t speed_divider, pll_lock_cycles;
-static float open_theta, open_omega;
+static uint16_t align_cycles, capture_cycles;
+static uint8_t speed_divider;
+static float open_theta, open_omega, speed_cmd;
+static float id_ref, iq_ref, iq_target;
 static float pll_theta, pll_omega, pll_integral;
+static float bemf_magnitude;
 static float speed_filter_alpha;
 static volatile float speed_feedback;
 static float est_alpha, est_beta, derivative_alpha, derivative_beta;
 static bool previous_valid;
 static CurrentSample previous_sample;
-static PIController pi_d = {0.1f, 0.05f, 0.0f};
-static PIController pi_q = {0.1f, 0.05f, 0.0f};
+static PIController pi_d = {0.0237f, 45.8f, 0.0f};
+static PIController pi_q = {0.0328f, 45.8f, 0.0f};
 static PIController pi_speed = {0.1f, 0.05f, 0.0f};
 
 /* Debugger setpoint in electrical rad/s. The original hardware has no
  * documented steering-wheel control protocol. LPUART stays available. */
-volatile float wref = RAMP_MAX;
+volatile float wref = MOTOR_SPEED_MAX;
 volatile float id, iq, vbus;
 volatile uint32_t control_max_cycles, control_speed_max_cycles;
 /* USER CODE END PV */
@@ -997,31 +1011,35 @@ static bool update_observer(const CurrentSample *sample, float alpha, float beta
     const float emf_q = emf_beta * cos_theta - emf_alpha * sin_theta;
     /* Existing startup is forward-only. A positive q-axis BEMF indicates
      * the forward lock branch. For this convention the PLL error is -emf_d. */
-    const float error = -emf_d;
-    pll_integral = clamp(pll_integral + PLL_KI * error * dt, 0.0f, 2.0f * RAMP_MAX);
-    pll_omega = clamp(PLL_KP * error + pll_integral, 0.0f, 2.0f * RAMP_MAX);
+    const float magnitude = sqrtf(emf_alpha * emf_alpha + emf_beta * emf_beta);
+    bemf_magnitude += (dt / (BEMF_FILTER_TAU_S + dt)) * (magnitude - bemf_magnitude);
+    const float error = -emf_d / fmaxf(magnitude, 0.75f);
+    pll_integral = clamp(pll_integral + PLL_KI * error * dt, 0.0f, PLL_SPEED_MAX);
+    pll_omega = clamp(PLL_KP * error + pll_integral, 0.0f, PLL_SPEED_MAX);
     pll_theta = wrap_angle(pll_theta + pll_omega * dt);
     previous_sample = *sample;
     return emf_q > 0.5f && fabsf(emf_d) < 0.3f * emf_q;
 }
 
-static PwmPoint modulate(float vd_cmd, float vq_cmd, float bus, float theta, float theta_adc)
+static void current_alpha_beta(const CurrentSample *sample, float *alpha, float *beta)
 {
-    if (bus < MIN_BUS_V)
-        return (PwmPoint){PWM_ARR/2u, PWM_ARR/2u, PWM_ARR/2u, theta_adc};
+    const float iv = (sample->iv - offset_v) * CURRENT_SCALE;
+    const float iw = (sample->iw - offset_w) * CURRENT_SCALE;
+    *alpha = -iv - iw;
+    *beta = SQRT3_DIV_3 * (iv - iw);
+}
 
-    float alpha, beta;
-    arm_inv_park_f32(vd_cmd, vq_cmd, &alpha, &beta,
-                     arm_sin_f32(theta), arm_cos_f32(theta));
+static PwmPoint modulate(float alpha, float beta, float counts_per_volt, float theta_adc)
+{
     const float a = alpha;
     const float b = -0.5f * alpha + SQRT3_DIV_2 * beta;
     const float c = -0.5f * alpha - SQRT3_DIV_2 * beta;
     const float common = -0.5f * (fmaxf(a, fmaxf(b, c)) + fminf(a, fminf(b, c)));
-    const float scale = PWM_ARR / bus;
+    const float center = 0.5f * PWM_ARR + 0.5f;
     return (PwmPoint){
-        (uint16_t)clamp(0.5f * PWM_ARR + (a + common) * scale + 0.5f, PWM_DUTY_MIN, PWM_DUTY_MAX),
-        (uint16_t)clamp(0.5f * PWM_ARR + (b + common) * scale + 0.5f, PWM_DUTY_MIN, PWM_DUTY_MAX),
-        (uint16_t)clamp(0.5f * PWM_ARR + (c + common) * scale + 0.5f, PWM_DUTY_MIN, PWM_DUTY_MAX),
+        (uint16_t)clamp(center + (a + common) * counts_per_volt, PWM_DUTY_MIN, PWM_DUTY_MAX),
+        (uint16_t)clamp(center + (b + common) * counts_per_volt, PWM_DUTY_MIN, PWM_DUTY_MAX),
+        (uint16_t)clamp(center + (c + common) * counts_per_volt, PWM_DUTY_MIN, PWM_DUTY_MAX),
         theta_adc
     };
 }
@@ -1029,10 +1047,83 @@ static PwmPoint modulate(float vd_cmd, float vq_cmd, float bus, float theta, flo
 static void reset_controller(void)
 {
     open_theta = open_omega = pll_theta = pll_omega = pll_integral = 0.0f;
-    derivative_alpha = derivative_beta = speed_feedback = 0.0f;
+    derivative_alpha = derivative_beta = speed_feedback = bemf_magnitude = 0.0f;
     previous_valid = false;
-    align_cycles = speed_divider = pll_lock_cycles = 0u;
+    align_cycles = speed_divider = capture_cycles = 0u;
+    id_ref = iq_ref = iq_target = speed_cmd = 0.0f;
     pi_d.integral = pi_q.integral = pi_speed.integral = 0.0f;
+}
+
+static void seed_foc(const CurrentSample *samples, float pll_next, float slip, float bus,
+                     float *vd_cmd, float *vq_cmd)
+{
+    float sum_d = 0.0f, sum_q = 0.0f;
+    for (uint8_t k = 0u; k < CURRENT_SAMPLES; ++k)
+    {
+        float alpha, beta;
+        current_alpha_beta(&samples[k], &alpha, &beta);
+        const float theta = pll_theta - (CURRENT_SAMPLES - 1u - k) * PWM_PERIOD_S * speed_feedback;
+        const float sine = arm_sin_f32(theta);
+        const float cosine = arm_cos_f32(theta);
+        sum_d += alpha * cosine + beta * sine;
+        sum_q += beta * cosine - alpha * sine;
+    }
+    id = sum_d / CURRENT_SAMPLES;
+    iq = sum_q / CURRENT_SAMPLES;
+
+    id_ref = ALIGN_CURRENT_A * arm_cos_f32(slip);
+    iq_target = iq_ref = ALIGN_CURRENT_A * arm_sin_f32(slip);
+    speed_divider = 0u;
+    speed_cmd = open_omega;
+    pi_speed.integral = clamp(iq_ref - pi_speed.kp * (speed_cmd - speed_feedback),
+                              -IQ_REF_LIMIT_A, IQ_REF_LIMIT_A);
+
+    /* The last point in the active block will be applied before the handoff.
+     * Express its voltage in the new frame and preload both PI integrators. */
+    const PwmPoint last = pwm_blocks[pwm_bank].point[PWM_POINTS - 1u];
+    const float volts_per_count = bus / PWM_ARR;
+    const float alpha = (2.0f * last.a - last.b - last.c) * (volts_per_count / 3.0f);
+    const float beta = ((float)last.b - last.c) * (volts_per_count * SQRT3_DIV_3);
+    const float sine = arm_sin_f32(pll_next);
+    const float cosine = arm_cos_f32(pll_next);
+    *vd_cmd = alpha * cosine + beta * sine;
+    *vq_cmd = beta * cosine - alpha * sine;
+    pi_d.integral = *vd_cmd - pi_d.kp * (id_ref - id);
+    pi_q.integral = *vq_cmd - pi_q.kp * (iq_ref - iq);
+}
+
+static void generate_pwm_block(PwmBlock *next, float vd_cmd, float vq_cmd, float bus)
+{
+    next->enable = drive_mode != DRIVE_OFF;
+    if (!next->enable)
+    {
+        for (uint8_t k = 0u; k < PWM_POINTS; ++k)
+            next->point[k] = (PwmPoint){PWM_ARR/2u, PWM_ARR/2u, PWM_ARR/2u, 0.0f};
+        return;
+    }
+
+    const bool closed_loop = drive_mode == DRIVE_FOC;
+    const float omega = closed_loop ? speed_feedback : open_omega;
+    const float theta = closed_loop ? wrap_angle(pll_theta + omega * MEASUREMENT_LEAD_S) : open_theta;
+    const float angle_step = omega * PWM_PERIOD_S;
+    const float sample_offset = omega * ADC_APERTURE_S;
+    const float counts_per_volt = PWM_ARR / bus;
+
+    float alpha, beta;
+    arm_inv_park_f32(vd_cmd, vq_cmd, &alpha, &beta, arm_sin_f32(theta), arm_cos_f32(theta));
+    const float step_sine = arm_sin_f32(angle_step);
+    const float step_cosine = arm_cos_f32(angle_step);
+    float theta_adc = wrap_angle(theta + sample_offset);
+    for (uint8_t k = 0u; k < PWM_POINTS; ++k)
+    {
+        next->point[k] = modulate(alpha, beta, counts_per_volt, theta_adc);
+        const float next_alpha = alpha * step_cosine - beta * step_sine;
+        beta = alpha * step_sine + beta * step_cosine;
+        alpha = next_alpha;
+        theta_adc = wrap_angle(theta_adc + angle_step);
+    }
+    if (!closed_loop)
+        open_theta = wrap_angle(theta + PWM_POINTS * angle_step);
 }
 
 static void run_control(void)
@@ -1044,39 +1135,37 @@ static void run_control(void)
     const CurrentSample *samples = current_blocks[current_read_bank];
     float sum_d = 0.0f, sum_q = 0.0f, sum_bus = 0.0f;
     float vd_cmd = 0.0f, vq_cmd = 0.0f;
-    bool speed_step = false, pll_locked = false;
-    static float iq_ref;
+    bool speed_step = false, pll_locked = false, handoff = false;
 
     for (uint8_t k = 0u; k < CURRENT_SAMPLES; ++k)
     {
         const CurrentSample *sample = &samples[k];
-        const float iv = (sample->iv - offset_v) * CURRENT_SCALE;
-        const float iw = (sample->iw - offset_w) * CURRENT_SCALE;
-        const float alpha = -iv - iw;
-        const float beta = SQRT3_DIV_3 * (iv - iw);
+        float alpha, beta;
+        current_alpha_beta(sample, &alpha, &beta);
         const float bus = sample->bus * BUS_SCALE;
-        const float sin_theta = arm_sin_f32(sample->theta);
-        const float cos_theta = arm_cos_f32(sample->theta);
-        sum_d += alpha * cos_theta + beta * sin_theta;
-        sum_q += beta * cos_theta - alpha * sin_theta;
+        const float sine = arm_sin_f32(sample->theta);
+        const float cosine = arm_cos_f32(sample->theta);
+        sum_d += alpha * cosine + beta * sine;
+        sum_q += beta * cosine - alpha * sine;
         sum_bus += bus;
         if (drive_mode == DRIVE_RAMP || drive_mode == DRIVE_FOC)
             pll_locked = update_observer(sample, alpha, beta, bus);
     }
     id = sum_d / CURRENT_SAMPLES;
     iq = sum_q / CURRENT_SAMPLES;
-    vbus = sum_bus / CURRENT_SAMPLES;
-    /* The full PLL output still integrates the electrical angle. Feed the
-     * speed PI the filtered I state, once per current cycle before decimation. */
+    const float bus = sum_bus / CURRENT_SAMPLES;
+    vbus = bus;
     speed_feedback += speed_filter_alpha * (pll_integral - speed_feedback);
-    current_read_bank ^= 1u;
-    atomic_store_explicit(&current_ready, false, memory_order_release);
+    const float speed_target = clamp(wref, 0.0f, MOTOR_SPEED_MAX);
 
-    if (vbus < MIN_BUS_V)
+    if (bus < MIN_BUS_V)
     {
-        drive_mode = DRIVE_OFF;
-        CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
-        reset_controller();
+        if (drive_mode != DRIVE_OFF)
+        {
+            CLEAR_BIT(TIM1->BDTR, TIM_BDTR_MOE);
+            drive_mode = DRIVE_OFF;
+            reset_controller();
+        }
     }
     else if (drive_mode == DRIVE_OFF)
     {
@@ -1088,46 +1177,53 @@ static void run_control(void)
         drive_mode = DRIVE_RAMP;
     }
 
-    if (drive_mode == DRIVE_ALIGN)
-        vd_cmd = 0.04f * vbus;
-    if (drive_mode == DRIVE_RAMP)
+    if (drive_mode == DRIVE_ALIGN || drive_mode == DRIVE_RAMP)
     {
-        open_omega = fminf(open_omega + CURRENT_PERIOD_S, clamp(wref, 0.0f, RAMP_MAX));
-        vq_cmd = vbus * (0.07f + 0.30f * open_omega / RAMP_MAX);
-        /* Compare rotor estimate and ramp angle at the next block boundary. */
-        const float lead = (PWM_POINTS - CURRENT_SAMPLES + 1u) * PWM_PERIOD_S - ADC_APERTURE_S;
-        const float predicted = wrap_angle(pll_theta + pll_omega * lead);
-        const float error = wrap_angle(predicted - open_theta + PI_RAD) - PI_RAD;
-        if (open_omega > 440.0f && pll_locked && fabsf(pll_omega - open_omega) < 45.0f &&
-            fabsf(error) < PI_RAD / 6.0f)
+        id_ref = fminf(ALIGN_CURRENT_A, id_ref + ALIGN_SLEW_A_S * CURRENT_PERIOD_S);
+        if (drive_mode == DRIVE_RAMP)
         {
-            if (++pll_lock_cycles >= 20u)
+            open_omega = fminf(open_omega + IF_ACCEL * CURRENT_PERIOD_S, speed_target);
+            const float pll_next = wrap_angle(pll_theta + speed_feedback * MEASUREMENT_LEAD_S);
+            const float slip = wrap_angle(open_theta - pll_next + PI_RAD) - PI_RAD;
+            const bool captured = bemf_magnitude >= BEMF_CAPTURE_V && pll_locked &&
+                                  fabsf(speed_feedback - open_omega) < fmaxf(6.0f, 0.1f * open_omega) &&
+                                  fabsf(slip) < 1.45f;
+            capture_cycles = captured ? capture_cycles + 1u : 0u;
+            if (capture_cycles >= CAPTURE_CYCLES)
             {
+                seed_foc(samples, pll_next, slip, bus, &vd_cmd, &vq_cmd);
                 drive_mode = DRIVE_FOC;
-                speed_divider = SPEED_DIVIDER - 1u;
+                handoff = true;
             }
         }
-        else
-            pll_lock_cycles = 0u;
     }
-    if (drive_mode == DRIVE_FOC)
+
+    if (drive_mode == DRIVE_FOC && !handoff)
     {
         if (++speed_divider == SPEED_DIVIDER)
         {
             speed_divider = 0u;
             speed_step = true;
-            iq_ref = run_pi(&pi_speed, clamp(wref, 0.0f, RAMP_MAX) - speed_feedback,
-                            SPEED_PERIOD_S, 3.0f);
+            speed_cmd += clamp(speed_target - speed_cmd, -FOC_ACCEL * SPEED_PERIOD_S,
+                               FOC_ACCEL * SPEED_PERIOD_S);
+            iq_target = run_pi(&pi_speed, speed_cmd - speed_feedback, SPEED_PERIOD_S, IQ_REF_LIMIT_A);
         }
-
-        const float limit = (float)(PWM_DUTY_MAX - PWM_DUTY_MIN) / PWM_ARR * vbus * SQRT3_DIV_3;
-        const float error_d = -id;
-        const float error_q = iq_ref - iq;
-        vd_cmd = run_pi(&pi_d, error_d, CURRENT_PERIOD_S, limit);
-        /* Limit the combined voltage vector, with d-axis priority. */
-        const float limit_q = sqrtf(fmaxf(0.0f, limit * limit - vd_cmd * vd_cmd));
-        vq_cmd = run_pi(&pi_q, error_q, CURRENT_PERIOD_S, limit_q);
+        const float d_step = ID_SLEW_A_S * CURRENT_PERIOD_S;
+        const float q_step = IQ_SLEW_A_S * CURRENT_PERIOD_S;
+        id_ref += clamp(-id_ref, -d_step, d_step);
+        iq_ref += clamp(iq_target - iq_ref, -q_step, q_step);
     }
+
+    if (drive_mode != DRIVE_OFF && !handoff)
+    {
+        const float limit = (float)(PWM_DUTY_MAX - PWM_DUTY_MIN) / PWM_ARR * bus * SQRT3_DIV_3;
+        vd_cmd = run_pi(&pi_d, id_ref - id, CURRENT_PERIOD_S, limit);
+        const float limit_q = sqrtf(fmaxf(0.0f, limit * limit - vd_cmd * vd_cmd));
+        vq_cmd = run_pi(&pi_q, iq_ref - iq, CURRENT_PERIOD_S, limit_q);
+    }
+
+    current_read_bank ^= 1u;
+    atomic_store_explicit(&current_ready, false, memory_order_release);
 
     if (atomic_load_explicit(&pwm_ready, memory_order_acquire))
     {
@@ -1135,19 +1231,7 @@ static void run_control(void)
         return;
     }
 
-    PwmBlock *next = &pwm_blocks[pwm_bank ^ 1u];
-    next->enable = drive_mode != DRIVE_OFF;
-    const bool closed_loop = drive_mode == DRIVE_FOC;
-    const float omega = closed_loop ? pll_omega : open_omega;
-    const float lead = (PWM_POINTS - CURRENT_SAMPLES + 1u) * PWM_PERIOD_S - ADC_APERTURE_S;
-    float theta = closed_loop ? wrap_angle(pll_theta + omega * lead) : open_theta;
-    for (uint8_t k = 0u; k < PWM_POINTS; ++k)
-    {
-        next->point[k] = modulate(vd_cmd, vq_cmd, vbus, theta,
-                                 wrap_angle(theta + omega * ADC_APERTURE_S));
-        theta = wrap_angle(theta + omega * PWM_PERIOD_S);
-    }
-    if (!closed_loop) open_theta = theta;
+    generate_pwm_block(&pwm_blocks[pwm_bank ^ 1u], vd_cmd, vq_cmd, bus);
 
     const uint32_t elapsed = DWT->CYCCNT - started;
     if (elapsed > control_max_cycles) control_max_cycles = elapsed;
@@ -1161,10 +1245,11 @@ static void run_control(void)
         atomic_store_explicit(&pwm_ready, true, memory_order_release);
 
     HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_1, DAC_ALIGN_12B_R,
-                     (uint32_t)((closed_loop ? pll_theta : open_theta) * (4095.0f / TWO_PI)));
+                     (uint32_t)((drive_mode == DRIVE_FOC ? pll_theta : open_theta) * (4095.0f / TWO_PI)));
     HAL_DAC_SetValue(&hdac1, DAC_CHANNEL_2, DAC_ALIGN_12B_R,
                      (uint32_t)clamp(2048.0f + 200.0f * id, 0.0f, 4095.0f));
 }
+
 /* USER CODE END 4 */
 
 /**

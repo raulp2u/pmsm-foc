@@ -35,20 +35,25 @@ pareamento trava a falha e limpa MOE. O diagnóstico fica em
 `drive_fault`. O firmware conserva o dead time de 20 ticks (cerca de
 133 ns no novo clock) e o mapa de pinos do inversor.
 
-Na partida, o firmware alinha o rotor e usa a rampa em malha aberta. Em
-FOC, os PIs de corrente rodam a 2 kHz. O PI de velocidade roda antes dos
-PIs de corrente a cada décimo ciclo e mantém a referência de `iq`
-entre atualizações. Os ângulos associados às amostras são previstos para
-o instante de aquisição a partir da rampa ou do PLL. O observador
-processa o lote respeitando o intervalo real entre amostras e usa a
-média dos duties aplicados ao longo desse intervalo no modelo de BEMF.
+Os PIs de corrente rodam a 2 kHz desde o alinhamento. A referência
+sobe até 2 A em um referencial fixo e depois gira com a rampa I/f de
+5 rad/s² elétricos. A troca para FOC exige magnitude de BEMF filtrada
+de pelo menos 1 V, captura do PLL e concordância com a rampa durante
+100 ms. Na troca, os integradores dos PIs de corrente são inicializados
+a partir do último vetor aplicado e das correntes recalculadas no
+referencial do PLL. Depois da troca, `id_ref` vai a zero a 2 A/s e
+`iq_ref` segue o PI de velocidade a até 20 A/s, com limite de
+referência de 3 A.
 
-O PLL integra a fase com sua saída completa, P + I. A realimentação do
-PI de velocidade usa o estado I com um passa-baixas de primeira ordem
-executado a 2 kHz e corte inicial de 80 Hz. Esse corte é ajustável e deve
-ser avaliado junto à banda da malha externa. A referência `wref` fica
-em rad/s elétricos. O valor de partida, 450 rad/s elétricos, equivale a
-71,6 Hz elétricos e cerca de 179 rpm para 48 polos.
+O observador recompõe a tensão a partir dos duties aplicados e usa o
+intervalo real entre as amostras. O PLL normaliza o erro de fase pela
+magnitude da BEMF e integra o ângulo com P + I. A velocidade filtrada
+do estado I, com corte de 80 Hz, alimenta a previsão do ângulo e o PI
+de velocidade a 200 Hz. Dentro do lote de PWM, o firmware gera os dez
+vetores por rotação incremental a partir do primeiro vetor e do passo
+angular. O setpoint de depuração `wref` está em rad/s elétricos.
+O valor inicial de 789,208 rad/s elétricos equivale a cerca de 314 rpm
+para 48 polos. A referência em FOC avança a 20 rad/s² elétricos.
 
 A interface do volante depende da definição de mensagens, IDs e
 comportamento em perda de comunicação. A placa tem conexões CAN no
@@ -73,3 +78,34 @@ o maior tempo de processamento visto pelo DWT, incluindo preempções.
 A leitura da flag ocorre no evento de 450 µs. Entre 250 µs e esse evento
 há 30.000 ciclos nominais de CPU. Verifique também a folga do último
 preload antes da transferência de 500 µs.
+
+### Simulação de partida em host
+
+O modelo usa as rotinas de controle e os callbacks extraídos de
+`Core/Src/main.c`, um inversor ideal chaveado e um barramento fixo de
+50 V. O ruído uniforme e independente é somado às entradas analógicas
+V e W antes da quantização. A opção `--noise-mv` recebe a amplitude
+de pico, com sinal positivo ou negativo. `--load` aplica torque
+resistente constante desde o início da rampa I/f.
+
+```sh
+python3 tools/simulate_startup.py --noise-mv 50 --seed 42 --angle 60 --trace /tmp/50mv.csv
+python3 tools/simulate_startup.py --noise-mv 200 --seed 901 --angle 30 --load 0.25 --trace /tmp/200mv.csv
+```
+
+Resultados em 90 s. A velocidade em regime é a média dos últimos 5 s.
+
+| Ruído de pico | Semente | Ângulo inicial elétrico | Carga (N·m) | Entrada em FOC (s) | Regime (rpm) | Pico de fase (A) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 mV | 42 | 60° | 0 | 9,41 | 314,02 | 3,62 |
+| 50 mV | 42 | 60° | 0 | 11,59 | 313,81 | 4,58 |
+| 50 mV | 341 | 120° | 0 | 9,42 | 313,79 | 4,33 |
+| 50 mV | 901 | 30° | 0,25 | 10,79 | 312,99 | 4,63 |
+| 200 mV | 42 | 60° | 0 | 22,41 | 310,68 | 8,45 |
+| 200 mV | 341 | 120° | 0 | 21,38 | 310,81 | 7,72 |
+| 200 mV | 901 | 30° | 0,25 | 19,45 | 309,08 | 7,65 |
+
+O modelo executa a sequência dos eventos e a lógica de controle em
+host. Dead time, atraso analógico, queda do barramento e tempo de
+execução das ISRs requerem medição no alvo. O limite de referência de
+3 A não é um limite físico da corrente instantânea de fase.
